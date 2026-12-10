@@ -19,6 +19,25 @@
 首次导入是授权操作：公开 GitHub 安装包不包含 SSH 密码、Relay 令牌或任何人的身份私钥。
 接入文件包含实验接入凭证，请仅通过可信的私密渠道交给获授权参与者，不能放到 GitHub。
 
+### 管理员：为获批用户自动生成接入文件
+
+先升级 ECS Relay 到包含 `participant_access=True` 的版本，保留现有数据库、TLS 配置和服务账号。
+在 ECS 上用以下命令为一个已获批用户生成 JSON；每个用户单独运行一次，使用不同的文件名。
+
+```sh
+sudo -u sidecar-ecs /opt/sidecar-ecs/venv/bin/python \
+  /opt/sidecar-ecs/current/scripts/issue_ecs_access.py issue --approved \
+  --relay-url https://189.24.102.37:8787 --ca-file /etc/sidecar-ecs/ca.pem \
+  --experiment-id ecs-toy-20261124 --valid-days 30 \
+  --output /var/lib/sidecar-ecs/participant-001.private.json
+```
+
+命令只报告文件路径、凭证 ID 和到期时间，不打印令牌。登记凭证 ID 与用户的对应关系后，
+通过可信私密渠道发给该用户；现有桌面版可直接导入。文件是持有者凭证，不绑定个人或设备，
+不要转发。发错或丢失时，用同一脚本执行 `revoke <access_id>`，再生成新文件。服务端实时
+检查吊销和到期，不需要重启。已发放的旧共享令牌不受单人吊销影响；若曾把共享令牌发给参与者，
+应先为其换发独立凭证，再由管理员单独轮换旧令牌。此流程不代替用户本人确认实验采集。
+
 ## 通信与数据
 
 - 每个用户的私钥、业务数据库和本地研究数据库保存在自己的系统用户数据目录。

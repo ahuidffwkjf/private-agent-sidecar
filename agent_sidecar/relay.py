@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import sqlite3
 import threading
 import time
@@ -33,11 +35,13 @@ def _authorized(store: RelayStore, action: str, body: Dict[str, Any], target: st
         return False
 
 
-def make_handler(store: RelayStore, access_token: str = "", rate_limit_per_minute: int = 0):
+def make_handler(store: RelayStore, access_token: str = "", rate_limit_per_minute: int = 0,
+                 *, participant_access: bool = False):
     from .toy_directory import TaskDirectory
     task_directory = TaskDirectory(store)
     rate_lock = threading.RLock()
     request_times = defaultdict(deque)
+    shared_token = access_token.encode('utf-8')
 
     def require_rate_limit(handler: JsonHandler) -> bool:
         if rate_limit_per_minute <= 0:
@@ -57,7 +61,13 @@ def make_handler(store: RelayStore, access_token: str = "", rate_limit_per_minut
     def require_access(handler: JsonHandler) -> bool:
         if not require_rate_limit(handler):
             return False
-        if access_token and handler.headers.get("X-Relay-Token", "") != access_token:
+        if shared_token or participant_access:
+            token = handler.headers.get("X-Relay-Token", "").encode('utf-8')
+            if shared_token and hmac.compare_digest(token, shared_token):
+                return True
+            if (participant_access and len(token) == 64
+                    and store.participant_access_active(hashlib.sha256(token).hexdigest(), int(time.time()))):
+                return True
             handler.send_json(401, {"error": "invalid_relay_token"})
             return False
         return True

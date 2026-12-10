@@ -29,6 +29,12 @@ class RelayStore:
                     identity_json TEXT NOT NULL,
                     created_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS relay_participant_access (
+                    access_id TEXT PRIMARY KEY,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    expires_at INTEGER NOT NULL,
+                    revoked_at INTEGER
+                );
                 CREATE TABLE IF NOT EXISTS messages (
                     message_id TEXT PRIMARY KEY,
                     sender_id TEXT NOT NULL,
@@ -61,6 +67,28 @@ class RelayStore:
                 """
             )
             self.db.execute("INSERT OR IGNORE INTO bounty_feed_meta VALUES (1, ?)", (uuid.uuid4().hex,))
+
+    def add_participant_access(self, access_id: str, token_hash: str, expires_at: int) -> None:
+        with self.lock, self.db:
+            self.db.execute(
+                'INSERT INTO relay_participant_access (access_id, token_hash, expires_at) VALUES (?, ?, ?)',
+                (access_id, token_hash, expires_at),
+            )
+
+    def participant_access_active(self, token_hash: str, now: int) -> bool:
+        with self.lock:
+            return self.db.execute(
+                'SELECT 1 FROM relay_participant_access WHERE token_hash = ? AND expires_at > ? AND revoked_at IS NULL',
+                (token_hash, now),
+            ).fetchone() is not None
+
+    def revoke_participant_access(self, access_id: str, now: int) -> bool:
+        with self.lock, self.db:
+            result = self.db.execute(
+                'UPDATE relay_participant_access SET revoked_at = ? WHERE access_id = ? AND revoked_at IS NULL',
+                (now, access_id),
+            )
+            return result.rowcount == 1
 
     def close(self) -> None:
         db = getattr(self, "db", None)

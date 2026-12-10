@@ -19,7 +19,10 @@ def load_access(path, allow_test_endpoint=False):
     path = Path(path)
     if not path.is_absolute() or path.stat().st_size > 32768:
         raise ValueError('invalid ECS access file')
-    value = json.loads(path.read_text('utf-8'))
+    return validate_access(json.loads(path.read_text('utf-8')))
+
+
+def validate_access(value):
     if not isinstance(value, dict) or set(value) != {'schema', 'relay_url', 'relay_token', 'ca_pem', 'experiment_id'}:
         raise ValueError('invalid ECS access fields')
     if value['schema'] != 'sidecar-ecs-access/1':

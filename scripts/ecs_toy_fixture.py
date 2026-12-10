@@ -20,7 +20,7 @@ from agent_sidecar.store import RelayStore
 
 
 class Fixture:
-    def __init__(self, root):
+    def __init__(self, root, *, participant_access=False):
         self.root = Path(root)
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'Synthetic local ECS test')])
@@ -38,7 +38,7 @@ class Fixture:
         (self.root / 'key.pem').chmod(0o600)
         token = secrets.token_urlsafe(48)
         self.store = RelayStore(self.root / 'relay.db')
-        handler = make_handler(self.store, token)
+        handler = make_handler(self.store, token, participant_access=participant_access)
         handler.log_message = lambda *args: None
         self.server = LoopbackHTTPServer(('127.0.0.1', 0), handler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

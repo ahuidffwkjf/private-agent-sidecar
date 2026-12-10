@@ -97,7 +97,7 @@ def main():
     from agent_sidecar.relay import make_handler
     from agent_sidecar.store import RelayStore
     store = RelayStore(Path(value['database']))
-    handler = make_handler(store, token, value['rate_limit_per_minute'])
+    handler = make_handler(store, token, value['rate_limit_per_minute'], participant_access=True)
     server = BoundedRelayServer((value['host'], value['port']), handler, context)
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
