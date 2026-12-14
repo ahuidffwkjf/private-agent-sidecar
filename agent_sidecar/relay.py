@@ -19,7 +19,7 @@ from .broadcast import verify_broadcast
 from .bootstrap import BOOTSTRAP_MANIFEST
 from .http_utils import JsonHandler, enable_tls
 from .harness_access import PROOF_HEADER, PROOF_WINDOW, proof_payload
-from .ecs_login import LOGIN_PATH, LoginError, redeem
+from .ecs_login import APPLICATION_PATH, LOGIN_PATH, LoginError, handle_application, redeem
 from .protocol import auth_payload, verify_envelope
 from .store import RelayStore
 
@@ -40,7 +40,7 @@ def _authorized(store: RelayStore, action: str, body: Dict[str, Any], target: st
 
 
 def make_handler(store: RelayStore, access_token: str = "", rate_limit_per_minute: int = 0,
-                 *, participant_access: bool = False):
+                 *, participant_access: bool = False, application_experiment: Optional[str] = None):
     from .toy_directory import TaskDirectory
     task_directory = TaskDirectory(store)
     rate_lock = threading.RLock()
@@ -157,15 +157,19 @@ def make_handler(store: RelayStore, access_token: str = "", rate_limit_per_minut
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
-            if self.path == LOGIN_PATH and participant_access:
+            is_application = self.path == APPLICATION_PATH and application_experiment is not None
+            if participant_access and (self.path == LOGIN_PATH or is_application):
                 if not require_rate_limit(self):
                     return
                 try:
                     if not 0 < int(self.headers.get('Content-Length', '0')) <= 4096:
                         raise ValueError()
-                    self.send_json(200, redeem(store, self.read_json()))
-                except LoginError:
-                    self.send_json(401, {'error': 'invitation_not_accepted'})
+                    payload = self.read_json()
+                    result = (handle_application(store, payload, application_experiment) if is_application
+                              else redeem(store, payload))
+                    self.send_json(200, result)
+                except LoginError as exc:
+                    self.send_json(429 if str(exc) == 'try_later' else 401, {'error': str(exc)})
                 except (ValueError, TypeError):
                     self.send_json(400, {'error': 'invalid_login_request'})
                 except sqlite3.Error:

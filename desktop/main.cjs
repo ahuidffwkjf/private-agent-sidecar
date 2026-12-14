@@ -19,10 +19,22 @@ let localUsers=[],selectedUser='Alice';
 const settingsFile=()=>path.join(app.getPath('userData'),'connection.json');
 const accessFile=()=>path.join(app.getPath('userData'),'ecs-access.private.json');
 const ecsWorkspace=()=>path.join(app.getPath('userData'),'ecs-workspace');
+const applicationFile=()=>path.join(app.getPath('userData'),'ecs-application.json');
+const applicationBootstrap=()=>JSON.parse(fs.readFileSync(
+  process.env.SIDECAR_SMOKE_DATA_DIR&&process.env.SIDECAR_SMOKE_BOOTSTRAP||path.join(__dirname,'assets','ecs-bootstrap.json'),'utf8'));
 const settingsURL=require('node:url').pathToFileURL(path.join(__dirname,'settings.html')).href;
 
 let enrollmentPending;
 let loginPending=false;
+function finishEcsLogin(bundle){
+  const {access}=parseEcsAccess(Buffer.from(JSON.stringify(bundle)));
+  if(access.schema!=='sidecar-ecs-access/2')throw new Error('Relay 未返回绑定 Harness 的接入配置。');
+  if(config.mode!=='ecs')writePrivateJson(settingsFile(),{mode:'ecs'});
+  writePrivateJson(accessFile(),access);
+  try{fs.rmSync(applicationFile(),{force:true});}catch{}
+  app.relaunch();app.quit();
+  return {ok:true};
+}
 function backendJson(input){
   const command=backendCommand({packaged:app.isPackaged,resources:process.resourcesPath,root});
   return new Promise((resolve,reject)=>{
@@ -141,6 +153,7 @@ async function start(){
       createMenu();
     }else origin=config.url;
     await window.loadURL(origin+(config.mode==='ecs'?'/ui?desktop=1&toy=1&online=1':localUsers.length?'/ui?desktop=1&toy=1':'/ui?desktop=1'));
+    if(config.mode==='ecs'&&fs.existsSync(applicationFile()))connectionSettings();
   } catch(error){
     await stopBackend();
     if(quitting)return;
@@ -152,7 +165,29 @@ if(!app.requestSingleInstanceLock())app.quit();
 else {
   app.on('second-instance',()=>{if(window){if(window.isMinimized())window.restore();window.show();window.focus();}});
   app.whenReady().then(()=>{
-    ipcMain.handle('connection:read',event=>{settingsSender(event);return {...config,ecsConfigured:fs.existsSync(accessFile())};});
+    ipcMain.handle('connection:read',event=>{settingsSender(event);return {...config,ecsConfigured:fs.existsSync(accessFile()),hasApplication:fs.existsSync(applicationFile())};});
+    ipcMain.handle('connection:application',async(event,action)=>{
+      settingsSender(event);
+      if(!['apply','status'].includes(action)||loginPending||enrollmentPending)return {error:'另一项身份操作正在进行，请稍后重试。'};
+      if(action==='status'&&!fs.existsSync(applicationFile()))return {status:'missing'};
+      loginPending=true;
+      try{
+        if(action==='apply')writePrivateJson(applicationFile(),{requested:true});
+        const response=await backendJson({mode:'ecs-application',action,bootstrap:applicationBootstrap()});
+        if(response.access)return finishEcsLogin(response.access);
+        if(response.status==='missing'){
+          fs.rmSync(applicationFile(),{force:true});
+          return {status:'missing'};
+        }
+        if(response.status==='pending'&&/^[a-f0-9]{32}$/.test(response.request_id)&&/^harness:[a-f0-9]{32}$/.test(response.harness_id)){
+          return {status:'pending',requestId:response.request_id,harnessId:response.harness_id};
+        }
+        const messages={application_not_accepted:'Relay 未接受此身份的申请。',relay_upgrade_required:'公网 Relay 尚未启用一键申请。',
+          try_later:'申请较多，请稍后重试。',different_experiment:'现有工作区属于另一个实验，未改变。',workspace_unavailable:'无法读取或写入本机工作区。'};
+        return {error:messages[response.error]||'无法连接 Relay，请检查网络后重试。'};
+      }catch{return {error:'无法完成申请或保存凭证，请检查本机数据目录后重试。'};}
+      finally{loginPending=false;}
+    });
     ipcMain.handle('connection:login',async(event,code)=>{
       settingsSender(event);
       if(loginPending||enrollmentPending)return {error:'另一项身份操作正在进行，请稍后重试。'};
@@ -165,11 +200,7 @@ else {
       try{
         const response=await backendJson({mode:'ecs-login',code});
         if(response.error)return {error:messages[response.error]||'Relay 返回的接入配置无效。'};
-        const {access}=parseEcsAccess(Buffer.from(JSON.stringify(response.access)));
-        if(access.schema!=='sidecar-ecs-access/2')return {error:'Relay 未返回绑定 Harness 的接入配置。'};
-        if(config.mode!=='ecs')writePrivateJson(settingsFile(),{mode:'ecs'});
-        writePrivateJson(accessFile(),access);
-        app.relaunch();app.quit();return {ok:true};
+        return finishEcsLogin(response.access);
       }catch{return {error:'无法完成登录。请检查本机数据目录后用同一个邀请码重试。'};}
       finally{loginPending=false;}
     });

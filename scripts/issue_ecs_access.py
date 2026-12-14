@@ -105,6 +105,10 @@ def main():
     invitation.add_argument('--output', required=True, type=Path)
     revoke = commands.add_parser('revoke')
     revoke.add_argument('access_id')
+    commands.add_parser('applications')
+    approve = commands.add_parser('approve')
+    approve.add_argument('request_id')
+    approve.add_argument('--valid-days', type=int, default=30)
     args = parser.parse_args()
     try:
         store = open_registry(args.config)
@@ -125,6 +129,14 @@ def main():
                 result = invite(store, relay_url=args.relay_url, ca_file=args.ca_file,
                                 experiment_id=args.experiment_id, valid_days=args.valid_days,
                                 valid_minutes=args.valid_minutes, output=args.output)
+            elif args.command == 'applications':
+                result = {'applications': store.pending_harness_applications(int(time.time()))}
+            elif args.command == 'approve':
+                if not re.fullmatch(r'[0-9a-f]{32}', args.request_id) or not 1 <= args.valid_days <= 90:
+                    raise ValueError('invalid request ID or validity period')
+                agent_id, expires_at = store.approve_harness_application(args.request_id, int(time.time()), args.valid_days * 86400)
+                result = {'status': 'approved', 'access_id': args.request_id,
+                          'harness_id': harness_id(agent_id), 'expires_at': expires_at}
             else:
                 if not re.fullmatch(r'[0-9a-f]{32}', args.access_id):
                     raise ValueError('invalid access identifier')

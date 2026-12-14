@@ -161,17 +161,22 @@ def main():
     root = Path(config['data_dir'])
     if not root.is_absolute():
         raise ValueError('data_dir must be absolute')
-    if config.get('mode') == 'ecs-login':
+    if config.get('mode') in ('ecs-login', 'ecs-application'):
         from .crypto import Identity
-        from .ecs_login import LoginError, decode_invite, login
+        from .ecs_login import LoginError, apply_or_check, decode_invite, login
         try:
-            decode_invite(config.get('code'))
+            applying = config['mode'] == 'ecs-application'
+            if not applying:
+                decode_invite(config.get('code'))
             marker = root / 'experiment.json'
             experiment = json.loads(marker.read_text('utf-8'))['experiment_id'] if marker.exists() else None
+            if applying and experiment is not None and experiment != config['bootstrap']['experiment_id']:
+                raise LoginError('different_experiment')
             node = root / 'node'
             node.mkdir(mode=0o700, parents=True, exist_ok=True)
             identity = Identity.load_or_create(node / 'identity.json')
-            result = {'access': login(config['code'], identity, existing_experiment=experiment)}
+            result = (apply_or_check(config['bootstrap'], identity, config['action']) if applying else
+                      {'access': login(config['code'], identity, existing_experiment=experiment)})
         except LoginError as exc:
             result = {'error': str(exc)}
         except (OSError, ValueError, KeyError, TypeError):

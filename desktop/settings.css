@@ -3,3 +3,5 @@
 main{max-width:34rem;margin-inline:auto}.brand{display:flex;align-items:center;gap:12px}.brand h1{margin:0}.brand strong{font-size:12px;color:#4c6154}
 #login{margin:24px 0 18px}#login label{font-weight:600}#invite-code{box-sizing:border-box;width:100%;padding:9px 10px;border:1px solid #aebbb2;border-radius:4px;background:#fff}#login-submit{width:100%;margin-top:12px;font-weight:600}#login-error,#login-status{margin:6px 0;overflow-wrap:anywhere}#login-error{color:#b23e3e}#login-status:empty,#login-error:empty,#enrollment-status:empty{display:none}
 details{border-top:1px solid #d2d8d4;padding-top:12px}summary{cursor:pointer;width:fit-content;font-weight:600}button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid #087c43;outline-offset:2px}
+#application{margin:24px 0 18px}#apply-submit{width:100%;font-weight:600}#application-status,#application-error{margin:6px 0;overflow-wrap:anywhere}#application-error{color:#b23e3e}#application-status:empty,#application-error:empty{display:none}
+#invitation-login{margin-bottom:14px}#invitation-login form{margin-top:12px}

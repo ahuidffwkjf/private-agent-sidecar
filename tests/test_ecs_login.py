@@ -12,12 +12,54 @@ import time
 import unittest
 
 from agent_sidecar.crypto import Identity
-from agent_sidecar.ecs_login import LoginError, encode_invite, login, login_signed_payload, redeem
+from agent_sidecar.ecs_login import (LoginError, application_payload, apply_or_check, encode_invite,
+                                    handle_application, login, login_signed_payload, redeem)
+from agent_sidecar.store import RelayStore
 from agent_sidecar.harness_access import enrollment
 from scripts.ecs_toy_fixture import Fixture
 
 
 class EcsLoginTests(unittest.TestCase):
+    def test_application_requires_approval_and_remains_bound_after_restart(self):
+        with tempfile.TemporaryDirectory() as root, closing(Fixture(root, participant_access=True)) as fixture:
+            config = json.loads(fixture.access_file.read_text())
+            experiment = config['experiment_id']
+            applicant, other = Identity.generate(), Identity.generate()
+            pending = apply_or_check(config, applicant, 'apply')
+            self.assertEqual(pending['status'], 'pending')
+            self.assertEqual(apply_or_check(config, applicant, 'apply'), pending)
+            self.assertEqual(apply_or_check(config, other, 'status'), {'status': 'missing'})
+            self.assertEqual(fixture.store.identities(), [])
+            request_id = pending['request_id']
+            self.assertEqual(fixture.store.pending_harness_applications(int(time.time()))[0]['request_id'], request_id)
+            now = int(time.time())
+            payload = {'action': 'status', 'enrollment': enrollment(applicant), 'experiment_id': experiment,
+                       'issued_at': now, 'nonce': secrets.token_hex(16)}
+            payload['signature'] = other.sign(application_payload(payload))
+            with self.assertRaises(LoginError):
+                handle_application(fixture.store, payload, experiment, now)
+            payload['signature'] = applicant.sign(application_payload(payload))
+            self.assertEqual(handle_application(fixture.store, payload, experiment, now)['status'], 'pending')
+            with self.assertRaises(LoginError):
+                handle_application(fixture.store, payload, experiment, now)
+            with self.assertRaises(LoginError):
+                handle_application(fixture.store, payload, experiment, now + 61)
+
+            with closing(RelayStore(Path(root) / 'relay.db')) as administrator:
+                administrator.approve_harness_application(request_id, now, 86400)
+                with self.assertRaises(ValueError):
+                    administrator.approve_harness_application(request_id, now, 86400)
+            access = apply_or_check(config, applicant, 'status')['access']
+            self.assertEqual(access['harness_id'], pending['harness_id'])
+            self.assertEqual(apply_or_check(config, applicant, 'status')['access'], access)
+            self.assertEqual(apply_or_check(config, other, 'status'), {'status': 'missing'})
+            token_hash = hashlib.sha256(access['relay_token'].encode()).hexdigest()
+            with closing(RelayStore(Path(root) / 'relay.db')) as administrator:
+                self.assertIsNotNone(administrator.harness_access(token_hash, now))
+                self.assertTrue(administrator.revoke_participant_access(request_id, now))
+            self.assertIsNone(fixture.store.harness_access(token_hash, now))
+            self.assertEqual(apply_or_check(config, applicant, 'status'), {'status': 'missing'})
+
     def new_invite(self, fixture, expires=None, experiment='synthetic-ecs-test'):
         legacy = json.loads(fixture.access_file.read_text())
         secret, access_id = secrets.token_urlsafe(32), secrets.token_hex(16)

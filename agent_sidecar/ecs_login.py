@@ -14,6 +14,8 @@ from .crypto import b64d, b64e, canonical, verify_signature
 from .harness_access import BOUND_ACCESS, PROOF_WINDOW, enrollment, enrollment_identity, harness_id
 
 LOGIN_PATH = '/v1/ecs/login'
+APPLICATION_PATH = '/v1/ecs/application'
+DEFAULT_EXPERIMENT = 'ecs-toy-20261124'
 PREFIX = 'sidecar-invite-v1.'
 MAX_CODE = 32768
 MAX_RESPONSE = 32768
@@ -82,37 +84,87 @@ def redeem(store, value, now=None):
             'experiment_id': experiment}
 
 
-def login(code, identity, *, existing_experiment=None):
-    from .online_desktop import validate_access
-    invite = decode_invite(code)
-    secret, experiment = invite['secret'], invite['experiment_id']
-    if existing_experiment is not None and experiment != existing_experiment:
-        raise LoginError('different_experiment')
-    stamp, nonce = int(time.time()), secrets.token_hex(16)
-    public = identity.public()
-    payload = {'secret': secret, 'enrollment': enrollment(identity), 'experiment_id': experiment,
-               'issued_at': stamp, 'nonce': nonce,
-               'signature': identity.sign(login_signed_payload(hashlib.sha256(secret.encode('ascii')).hexdigest(),
-                                                                public, experiment, stamp, nonce))}
+def post(config, path, payload, rejection):
     opener = build_opener(NoRelayRedirect(), ProxyHandler({}),
-                          HTTPSHandler(context=ssl.create_default_context(cadata=invite['ca_pem'])))
-    request = Request(invite['relay_url'] + LOGIN_PATH, data=canonical(payload), headers={'Content-Type': 'application/json'})
+                          HTTPSHandler(context=ssl.create_default_context(cadata=config['ca_pem'])))
+    request = Request(config['relay_url'] + path, data=canonical(payload), headers={'Content-Type': 'application/json'})
     try:
         with opener.open(request, timeout=10) as response:
             raw = response.read(MAX_RESPONSE + 1)
     except HTTPError as exc:
         exc.close()
-        reason = {401: 'invitation_not_accepted', 404: 'relay_upgrade_required', 429: 'try_later'}.get(exc.code, 'relay_unavailable')
+        reason = {401: rejection, 404: 'relay_upgrade_required', 429: 'try_later'}.get(exc.code, 'relay_unavailable')
         raise LoginError(reason) from None
     except (OSError, URLError):
         raise LoginError('relay_unavailable') from None
     try:
         if len(raw) > MAX_RESPONSE:
             raise ValueError()
-        result = json.loads(raw)
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        raise LoginError('invalid_relay_response') from None
+
+
+def validated_bundle(result, config, identity):
+    from .online_desktop import validate_access
+    try:
         if (set(result) != {'schema', 'relay_token', 'harness_id', 'experiment_id'} or result['schema'] != BOUND_ACCESS
-                or result['harness_id'] != harness_id(identity.agent_id) or result['experiment_id'] != experiment):
+                or result['harness_id'] != harness_id(identity.agent_id) or result['experiment_id'] != config['experiment_id']):
             raise ValueError()
-        return validate_access({**result, 'relay_url': invite['relay_url'], 'ca_pem': invite['ca_pem']})
+        return validate_access({**result, 'relay_url': config['relay_url'], 'ca_pem': config['ca_pem']})
     except (ValueError, TypeError, KeyError):
         raise LoginError('invalid_relay_response') from None
+
+
+def login(code, identity, *, existing_experiment=None):
+    invite = decode_invite(code)
+    secret, experiment = invite['secret'], invite['experiment_id']
+    if existing_experiment is not None and experiment != existing_experiment:
+        raise LoginError('different_experiment')
+    stamp, nonce = int(time.time()), secrets.token_hex(16)
+    payload = {'secret': secret, 'enrollment': enrollment(identity), 'experiment_id': experiment,
+               'issued_at': stamp, 'nonce': nonce,
+               'signature': identity.sign(login_signed_payload(hashlib.sha256(secret.encode('ascii')).hexdigest(),
+                                                                identity.public(), experiment, stamp, nonce))}
+    return validated_bundle(post(invite, LOGIN_PATH, payload, 'invitation_not_accepted'), invite, identity)
+
+
+def application_payload(value):
+    return canonical(['sidecar-ecs-application/1', {key: item for key, item in value.items() if key != 'signature'}])
+
+
+def handle_application(store, value, experiment, now=None):
+    from cryptography.exceptions import InvalidSignature
+    now = int(time.time()) if now is None else now
+    try:
+        if (not isinstance(value, dict) or set(value) != {'action', 'enrollment', 'experiment_id', 'issued_at', 'nonce', 'signature'}
+                or value['action'] not in ('apply', 'status') or value['experiment_id'] != experiment
+                or type(value['issued_at']) is not int or abs(now - value['issued_at']) > PROOF_WINDOW
+                or not re.fullmatch(r'[a-f0-9]{32}', value['nonce'])
+                or not re.fullmatch(r'[A-Za-z0-9_-]{86}', value['signature'])):
+            raise ValueError()
+        identity = enrollment_identity(value['enrollment'])
+        if not verify_signature(identity.signing_key, value['signature'], application_payload(value)):
+            raise ValueError()
+    except (ValueError, TypeError, InvalidSignature) as exc:
+        raise LoginError('application_not_accepted') from exc
+
+    return store.harness_application(identity, value['action'], experiment, value['nonce'],
+                                     value['issued_at'] + PROOF_WINDOW + 1, now)
+
+
+def apply_or_check(config, identity, action):
+    value = {'action': action, 'enrollment': enrollment(identity), 'experiment_id': config['experiment_id'],
+             'issued_at': int(time.time()), 'nonce': secrets.token_hex(16)}
+    value['signature'] = identity.sign(application_payload(value))
+    result = post(config, APPLICATION_PATH, value, 'application_not_accepted')
+    if not isinstance(result, dict):
+        raise LoginError('invalid_relay_response')
+    if result.get('status') == 'approved':
+        return {'access': validated_bundle(result.get('access'), config, identity)}
+    if result.get('status') == 'missing':
+        return {'status': 'missing'}
+    request_id = result.get('request_id')
+    if result.get('status') == 'pending' and isinstance(request_id, str) and re.fullmatch(r'[a-f0-9]{32}', request_id):
+        return {'status': 'pending', 'request_id': request_id, 'harness_id': harness_id(identity.agent_id)}
+    raise LoginError('invalid_relay_response')

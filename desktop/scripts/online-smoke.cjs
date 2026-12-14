@@ -25,7 +25,7 @@ async function main(){
     const until=Date.now()+30000;let settings;
     while(Date.now()<until){settings=unconfigured.windows().find(p=>p.url().endsWith('/settings.html'));if(settings)break;await new Promise(resolve=>setTimeout(resolve,100));}
     assert(settings,'first launch must show access provisioning');
-    await settings.getByRole('button',{name:'登录',exact:true}).waitFor();
+    await settings.getByRole('button',{name:'一键申请',exact:true}).waitFor();
     await settings.locator('#advanced-settings summary').click();
     assert(await settings.locator('input[value=ecs]').isChecked());
     assert.equal(fs.existsSync(path.join(fresh,'workspace')),false);

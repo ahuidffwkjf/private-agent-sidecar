@@ -3,6 +3,12 @@
 <body>
   <main>
     <header class="brand"><img src="assets/icon.png" width="34" height="34" alt=""><div><strong>Sidecar Toy</strong><h1>登录 ECS 在线协作</h1></div></header>
+    <section id="application" aria-label="接入申请">
+      <button id="apply-submit" type="button" disabled>一键申请</button>
+      <p id="application-status" role="status"></p>
+      <p id="application-error" role="alert"></p>
+    </section>
+    <details id="invitation-login"><summary>使用邀请码登录</summary>
     <form id="login" autocomplete="off">
       <label for="invite-code">管理员邀请码</label>
       <input id="invite-code" type="password" maxlength="32768" spellcheck="false" required disabled>
@@ -10,6 +16,7 @@
       <p id="login-status" role="status"></p>
       <p id="login-error" role="alert"></p>
     </form>
+    </details>
     <details id="advanced-settings">
       <summary>连接设置</summary>
       <form id="settings">

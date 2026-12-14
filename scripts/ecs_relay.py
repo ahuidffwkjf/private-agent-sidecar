@@ -95,9 +95,11 @@ def main():
         print(json.dumps({'configuration': 'valid', 'tls_required': True, 'port': value['port']}))
         return
     from agent_sidecar.relay import make_handler
+    from agent_sidecar.ecs_login import DEFAULT_EXPERIMENT
     from agent_sidecar.store import RelayStore
     store = RelayStore(Path(value['database']))
-    handler = make_handler(store, token, value['rate_limit_per_minute'], participant_access=True)
+    handler = make_handler(store, token, value['rate_limit_per_minute'], participant_access=True,
+                           application_experiment=DEFAULT_EXPERIMENT)
     server = BoundedRelayServer((value['host'], value['port']), handler, context)
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())

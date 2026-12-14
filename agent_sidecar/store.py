@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -52,6 +53,14 @@ class RelayStore:
                     access_id TEXT PRIMARY KEY, invite_hash TEXT NOT NULL UNIQUE,
                     experiment_id TEXT NOT NULL, expires_at INTEGER NOT NULL,
                     access_seconds INTEGER NOT NULL, agent_id TEXT, revoked_at INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS relay_harness_applications (
+                    request_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, experiment_id TEXT NOT NULL,
+                    identity_json TEXT NOT NULL, expires_at INTEGER NOT NULL,
+                    UNIQUE (agent_id, experiment_id)
+                );
+                CREATE TABLE IF NOT EXISTS relay_application_key (
+                    id INTEGER PRIMARY KEY CHECK(id=1), secret BLOB NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS messages (
                     message_id TEXT PRIMARY KEY,
@@ -132,12 +141,90 @@ class RelayStore:
             )
             invite = self.db.execute('UPDATE relay_harness_invites SET revoked_at = ? WHERE access_id = ? AND revoked_at IS NULL',
                                      (now, access_id))
-            return bool(legacy.rowcount or bound.rowcount or invite.rowcount)
+            application = self.db.execute('DELETE FROM relay_harness_applications WHERE request_id = ?', (access_id,))
+            return bool(legacy.rowcount or bound.rowcount or invite.rowcount or application.rowcount)
 
     def add_harness_invite(self, access_id, invite_hash, experiment, expires_at, access_seconds):
         with self.lock, self.db:
             self.db.execute('INSERT INTO relay_harness_invites VALUES (?, ?, ?, ?, ?, NULL, NULL)',
                             (access_id, invite_hash, experiment, expires_at, access_seconds))
+
+    def _application_token(self, row):
+        import hmac
+        from .crypto import b64e, canonical
+
+        secret = self.db.execute('SELECT secret FROM relay_application_key WHERE id=1').fetchone()
+        if secret is None:
+            self.db.execute('INSERT INTO relay_application_key VALUES (1, ?)', (secrets.token_bytes(48),))
+            secret = self.db.execute('SELECT secret FROM relay_application_key WHERE id=1').fetchone()
+        return b64e(hmac.digest(secret[0], canonical(['sidecar-ecs-application-token/1', row['request_id'],
+                    row['experiment_id'], row['identity_json']]), 'sha384'))
+
+    def harness_application(self, identity, action, experiment, nonce, nonce_expiry, now):
+        import hashlib
+        from .ecs_login import LoginError
+        from .harness_access import BOUND_ACCESS, harness_id
+
+        encoded = json.dumps(identity.as_dict(), sort_keys=True, separators=(',', ':'))
+        with self.lock, self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            self.db.execute('DELETE FROM relay_harness_applications WHERE expires_at <= ?', (now,))
+            row = self.db.execute('SELECT * FROM relay_harness_applications WHERE agent_id = ? AND experiment_id = ?',
+                                  (identity.agent_id, experiment)).fetchone()
+            if row and row['identity_json'] != encoded:
+                raise LoginError('application_not_accepted')
+            if not row and action == 'status':
+                return {'status': 'missing'}
+            if not row and self.db.execute('SELECT count(*) FROM relay_harness_applications').fetchone()[0] >= 1024:
+                raise LoginError('try_later')
+            self.db.execute('DELETE FROM relay_harness_nonces WHERE expires_at <= ?', (now,))
+            unique = self.db.execute('INSERT OR IGNORE INTO relay_harness_nonces VALUES (?, ?, ?)',
+                                     ('application:' + identity.agent_id, nonce, nonce_expiry))
+            if unique.rowcount != 1:
+                raise LoginError('application_not_accepted')
+            if row:
+                request_id = row['request_id']
+                issued = self.db.execute('SELECT 1 FROM relay_harness_access WHERE access_id = ?', (request_id,)).fetchone()
+                if issued:
+                    token = self._application_token(row)
+                    if not self.harness_access(hashlib.sha256(token.encode('ascii')).hexdigest(), now):
+                        self.db.execute('DELETE FROM relay_harness_applications WHERE request_id = ?', (request_id,))
+                        return {'status': 'missing'}
+                    return {'status': 'approved', 'access': {'schema': BOUND_ACCESS, 'relay_token': token,
+                        'harness_id': harness_id(identity.agent_id), 'experiment_id': experiment}}
+            else:
+                request_id = uuid.uuid4().hex
+                self.db.execute('INSERT INTO relay_harness_applications VALUES (?, ?, ?, ?, ?)',
+                                (request_id, identity.agent_id, experiment, encoded, now + 86400))
+            return {'status': 'pending', 'request_id': request_id}
+
+    def pending_harness_applications(self, now):
+        with self.lock:
+            return [dict(row) for row in self.db.execute('SELECT request_id, agent_id, experiment_id, expires_at '
+                'FROM relay_harness_applications AS app WHERE expires_at > ? AND NOT EXISTS '
+                '(SELECT 1 FROM relay_harness_access AS access WHERE access.access_id = app.request_id) ORDER BY expires_at', (now,))]
+
+    def approve_harness_application(self, request_id, now, valid_seconds):
+        import hashlib
+
+        with self.lock, self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            row = self.db.execute('SELECT * FROM relay_harness_applications WHERE request_id = ? AND expires_at > ?',
+                                  (request_id, now)).fetchone()
+            if not row or self.db.execute('SELECT 1 FROM relay_harness_access WHERE access_id = ?', (request_id,)).fetchone():
+                raise ValueError('application not pending')
+            identity = PublicIdentity.from_dict(json.loads(row['identity_json']))
+            existing = self.db.execute('SELECT identity_json FROM agents WHERE agent_id = ?', (identity.agent_id,)).fetchone()
+            if existing and existing['identity_json'] != row['identity_json']:
+                raise ValueError('registered identity conflict')
+            token = self._application_token(row)
+            expires = now + valid_seconds
+            self.db.execute('INSERT OR IGNORE INTO agents VALUES (?, ?, ?)', (identity.agent_id, row['identity_json'], now))
+            self.db.execute('INSERT INTO relay_harness_access VALUES (?, ?, ?, NULL, ?, ?)',
+                            (request_id, hashlib.sha256(token.encode('ascii')).hexdigest(), expires, identity.agent_id, identity.signing_key))
+            self.db.execute('UPDATE relay_harness_applications SET expires_at = ? WHERE request_id = ?',
+                            (now + 86400, request_id))
+            return identity.agent_id, expires
 
     def redeem_harness_invite(self, invite_hash, experiment, identity, token_hash, nonce, nonce_expiry, now):
         encoded = json.dumps(identity.as_dict(), sort_keys=True, separators=(',', ':'))

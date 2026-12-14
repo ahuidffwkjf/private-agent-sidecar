@@ -1,5 +1,6 @@
 """Synthetic loopback TLS Relay for desktop acceptance, never a public deployment."""
 import datetime
+import hashlib
 import ipaddress
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import ssl
 import sys
 import threading
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cryptography import x509
@@ -38,7 +40,8 @@ class Fixture:
         (self.root / 'key.pem').chmod(0o600)
         token = secrets.token_urlsafe(48)
         self.store = RelayStore(self.root / 'relay.db')
-        handler = make_handler(self.store, token, participant_access=participant_access)
+        handler = make_handler(self.store, token, participant_access=participant_access,
+                               application_experiment='synthetic-ecs-test' if participant_access else None)
         handler.log_message = lambda *args: None
         self.server = LoopbackHTTPServer(('127.0.0.1', 0), handler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -67,13 +70,25 @@ if __name__ == '__main__':
         try:
             ready = {'access_file': str(fixture.access_file), 'synthetic': True}
             if with_invite:
-                from scripts.issue_ecs_access import invite
+                from agent_sidecar.ecs_login import encode_invite
                 legacy = json.loads(fixture.access_file.read_text())
                 code_file = Path(root) / 'test.invite.private.txt'
-                invite(fixture.store, relay_url=legacy['relay_url'], ca_file=Path(root) / 'cert.pem',
-                       experiment_id=legacy['experiment_id'], valid_days=1, valid_minutes=5, output=code_file)
-                ready['invitation_file'] = str(code_file)
+                secret = secrets.token_urlsafe(32)
+                fixture.store.add_harness_invite(secrets.token_hex(16), hashlib.sha256(secret.encode()).hexdigest(),
+                                                 legacy['experiment_id'], int(time.time()) + 300, 86400)
+                code_file.write_text(encode_invite(legacy['relay_url'], legacy['ca_pem'], legacy['experiment_id'], secret))
+                code_file.chmod(0o600)
+                bootstrap = Path(root) / 'bootstrap.json'
+                bootstrap.write_text(json.dumps({key: legacy[key] for key in ('relay_url', 'ca_pem', 'experiment_id')}))
+                ready.update(invitation_file=str(code_file), bootstrap_file=str(bootstrap))
             print(json.dumps(ready), flush=True)
-            sys.stdin.read()
+            for line in sys.stdin:
+                if not with_invite:
+                    continue
+                command = json.loads(line)
+                if set(command) != {'approve'}:
+                    raise ValueError('unknown fixture command')
+                fixture.store.approve_harness_application(command['approve'], int(time.time()), 86400)
+                print(json.dumps({'status': 'approved'}), flush=True)
         finally:
             fixture.close()
