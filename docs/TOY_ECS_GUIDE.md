@@ -6,8 +6,9 @@
 ## 接入
 
 1. 下载自己系统的安装包，安装后打开 Sidecar Toy，不用安装 Python、Node.js 或 DSH。
-2. 首次启动选择默认的「ECS 在线协作」，导入管理员私下提供的接入 JSON 文件。
-   核对服务器地址和证书指纹，确认导入后保存并重启。
+2. 首次启动新版客户端，在登录页粘贴从可信管理员私下收到的邀请码，点「登录」。
+   客户端通过 HTTPS 向 Relay 兑换与本机 Harness 绑定的凭证，自动保存并打开工作区。
+   同一个工作区以后可直接打开；凭证到期后，用新的邀请码登录会保留 Harness ID。
 3. 填写自己的昵称，阅读并明确确认实验采集范围。
 4. 从通讯录查看在线节点，可发送联系人申请；双方确认长期信任后才能私聊。
 5. 在广播大厅发布任务，然后在任务详情选择「邀请在线用户」，也可在在线联系人的
@@ -19,24 +20,45 @@
 首次导入是授权操作：公开 GitHub 安装包不包含 SSH 密码、Relay 令牌或任何人的身份私钥。
 接入文件包含实验接入凭证，请仅通过可信的私密渠道交给获授权参与者，不能放到 GitHub。
 
-### 管理员：为获批用户自动生成接入文件
+### 管理员：发放邀请码
 
-先升级 ECS Relay 到包含 `participant_access=True` 的版本，保留现有数据库、TLS 配置和服务账号。
-在 ECS 上用以下命令为一个已获批用户生成 JSON；每个用户单独运行一次，使用不同的文件名。
+此流程需要同时升级 ECS Relay 和桌面版。管理员仍须先批准用户；没有公开注册接口。
+以下命令将一次性邀请码写入 ECS 上权限为 `0600` 的文件，不会在终端打印邀请码：
+
+```sh
+sudo -u sidecar-ecs /opt/sidecar-ecs/venv/bin/python \
+  /opt/sidecar-ecs/current/scripts/issue_ecs_access.py invite --approved \
+  --relay-url https://189.24.102.37:8787 --ca-file /etc/sidecar-ecs/ca.pem \
+  --experiment-id ecs-toy-20261124 --valid-minutes 60 --valid-days 30 \
+  --output /var/lib/sidecar-ecs/participant-002.invite.private.txt
+```
+
+记下 `access_id` 与收件人的对应关系，通过可信私密渠道发送文件内的一整行邀请码。邀请码含 Relay 地址和该
+部署的公开 CA；只接受可信管理员发来的码。首次成功兑换会绑定一个 Harness；到期前只有同一把私钥可重试，
+如果本机写盘或网络中断可用原码重试。邀请码默认 60 分钟有效，兑换成功的接入凭证默认 30 天有效。
+`revoke <access_id>` 可取消未用邀请码，也可同时撤销已兑换凭证。绑定不会预先同意实验采集或授予节点信任。
+
+### 备用流程：手动签发和导入 JSON
+
+先升级 ECS Relay 和桌面版到支持 `sidecar-ecs-access/2` 的版本。保留现有数据库、TLS 配置、服务账号和本机工作区。
+通过可信渠道确认收件人和公开登记文件确实相符。让 `sidecar-ecs` 能读取登记文件，例如把它放到服务账号的私有状态目录；
+为每个已获批 Harness 单独运行以下命令，使用不同的输出文件名：
 
 ```sh
 sudo -u sidecar-ecs /opt/sidecar-ecs/venv/bin/python \
   /opt/sidecar-ecs/current/scripts/issue_ecs_access.py issue --approved \
+  --enrollment /var/lib/sidecar-ecs/harness-enrollment.json \
   --relay-url https://189.24.102.37:8787 --ca-file /etc/sidecar-ecs/ca.pem \
   --experiment-id ecs-toy-20261124 --valid-days 30 \
   --output /var/lib/sidecar-ecs/participant-001.private.json
 ```
 
-命令只报告文件路径、凭证 ID 和到期时间，不打印令牌。登记凭证 ID 与用户的对应关系后，
-通过可信私密渠道发给该用户；现有桌面版可直接导入。文件是持有者凭证，不绑定个人或设备，
-不要转发。发错或丢失时，用同一脚本执行 `revoke <access_id>`，再生成新文件。服务端实时
-检查吊销和到期，不需要重启。已发放的旧共享令牌不受单人吊销影响；若曾把共享令牌发给参与者，
-应先为其换发独立凭证，再由管理员单独轮换旧令牌。此流程不代替用户本人确认实验采集。
+命令只报告文件路径、凭证 ID、Harness ID 和到期时间，不打印令牌。将绑定文件通过私密渠道发给获批用户。
+Relay 验证令牌和对应本机私钥的请求签名；只复制接入 JSON 不能在另一身份下使用。私钥不随登记或接入 JSON 分发。
+同一个工作区续签、重启或换模型不改变 Harness ID。删除工作区或丢失身份密钥后须重新登记，不会自动恢复旧身份；同一工作区内的多个 actor 仍共享一个 Harness ID。
+发错、泄露或换发后用同一脚本执行 `revoke <access_id>`；到期和吊销无需重启 Relay。
+已有的 v1 文件仍为旧式持有者凭证，不会自动绑定；换发 v2 并验证上线后，撤销原独立 v1 凭证，再按计划轮换旧共享令牌。
+v2 绑定不授予节点信任、任务成员权限或实验采集同意。
 
 ## 通信与数据
 

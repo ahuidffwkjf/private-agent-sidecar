@@ -11,7 +11,7 @@
   "scripts": {
     "setup": "node scripts/python.cjs setup",
     "start": "node scripts/python.cjs setup && electron .",
-    "test": "node --test tests/policy.test.cjs tests/settings.test.cjs",
+    "test": "node --test tests/policy.test.cjs tests/settings.test.cjs tests/persistence.test.cjs",
     "smoke": "node scripts/toy-smoke.cjs",
     "backend:build": "node scripts/python.cjs build",
     "runtime:install": "node node_modules/electron/install.js",
@@ -35,6 +35,7 @@
     "files": [
       "main.cjs",
       "policy.cjs",
+      "persistence.cjs",
       "settings.html",
       "settings.js",
       "settings.css",

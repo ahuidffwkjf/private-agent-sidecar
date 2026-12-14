@@ -1,10 +1,11 @@
 const {app,BrowserWindow,Menu,dialog,ipcMain,session,shell}=require('electron');
-const {spawn}=require('node:child_process');
+const {spawn,execFile}=require('node:child_process');
 const {randomBytes}=require('node:crypto');
 const fs=require('node:fs');
 const path=require('node:path');
 const readline=require('node:readline');
-const {validateConnection,trustedNavigation,trustedLocalFileNavigation,backendCommand,validateReady}=require('./policy.cjs');
+const {ECS_ACCESS_LIMIT,parseEcsAccess,parseHarnessEnrollment,validateConnection,trustedNavigation,trustedLocalFileNavigation,backendCommand,validateReady}=require('./policy.cjs');
+const {writePrivateJson}=require('./persistence.cjs');
 
 app.setName('Sidecar Toy');
 app.setPath('userData',path.join(app.getPath('appData'),'Sidecar Toy'));
@@ -17,17 +18,35 @@ let window,settingsWindow,backend,config={mode:'ecs'},origin='',quitting=false,b
 let localUsers=[],selectedUser='Alice';
 const settingsFile=()=>path.join(app.getPath('userData'),'connection.json');
 const accessFile=()=>path.join(app.getPath('userData'),'ecs-access.private.json');
+const ecsWorkspace=()=>path.join(app.getPath('userData'),'ecs-workspace');
 const settingsURL=require('node:url').pathToFileURL(path.join(__dirname,'settings.html')).href;
 
-function writeSettings(value){
-  const filename=settingsFile();fs.mkdirSync(path.dirname(filename),{recursive:true,mode:0o700});
-  const temporary=filename+'.tmp';fs.writeFileSync(temporary,JSON.stringify(value,null,2),{mode:0o600});
-  fs.renameSync(temporary,filename);
+let enrollmentPending;
+let loginPending=false;
+function backendJson(input){
+  const command=backendCommand({packaged:app.isPackaged,resources:process.resourcesPath,root});
+  return new Promise((resolve,reject)=>{
+    const child=execFile(command.file,command.args,{cwd:app.isPackaged?process.resourcesPath:root,
+      windowsHide:true,timeout:25000,maxBuffer:65536},(error,stdout)=>{
+      if(error){reject(new Error('本机后端未能完成操作'));return;}
+      try{resolve(JSON.parse(stdout));}
+      catch{reject(new Error('本机后端响应无效'));}
+    });
+    child.stdin.on('error',()=>{});
+    child.stdin.end(JSON.stringify({...input,data_dir:ecsWorkspace()})+'\n');
+  });
 }
+function localHarnessEnrollment(){
+  if(enrollmentPending)return enrollmentPending;
+  enrollmentPending=backendJson({mode:'ecs-enrollment'}).then(parseHarnessEnrollment)
+    .finally(()=>{enrollmentPending=null;});
+  return enrollmentPending;
+}
+
 function connectionSettings(){
   if(settingsWindow&&!settingsWindow.isDestroyed()){settingsWindow.focus();return;}
   settingsWindow=new BrowserWindow({width:580,height:650,minWidth:480,minHeight:560,parent:window,
-    title:'连接设置',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),nodeIntegration:false,contextIsolation:true,sandbox:true}});
+    title:'Sidecar 登录',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),nodeIntegration:false,contextIsolation:true,sandbox:true}});
   settingsWindow.webContents.setWindowOpenHandler(()=>({action:'deny'}));
   settingsWindow.webContents.on('will-navigate',(event,url)=>{if(!trustedLocalFileNavigation(url,settingsURL))event.preventDefault();});
   settingsWindow.loadFile(path.join(__dirname,'settings.html'));
@@ -88,7 +107,7 @@ async function startBackend(){
     });
     // Session token is private IPC data; never command-line arguments or query strings.
     child.stdin.on('error',()=>{});
-    child.stdin.write(JSON.stringify({token,data_dir:path.join(app.getPath('userData'),config.mode==='ecs'?'ecs-workspace':'workspace'),mode:config.mode==='ecs'?'ecs':'toy',...(config.mode==='ecs'?{access_file:accessFile()}:{})})+'\n');
+    child.stdin.write(JSON.stringify({token,data_dir:config.mode==='ecs'?ecsWorkspace():path.join(app.getPath('userData'),'workspace'),mode:config.mode==='ecs'?'ecs':'toy',...(config.mode==='ecs'?{access_file:accessFile()}:{})})+'\n');
   });
   backendReady=true;
   child.once('exit',()=>{
@@ -134,24 +153,60 @@ else {
   app.on('second-instance',()=>{if(window){if(window.isMinimized())window.restore();window.show();window.focus();}});
   app.whenReady().then(()=>{
     ipcMain.handle('connection:read',event=>{settingsSender(event);return {...config,ecsConfigured:fs.existsSync(accessFile())};});
+    ipcMain.handle('connection:login',async(event,code)=>{
+      settingsSender(event);
+      if(loginPending||enrollmentPending)return {error:'另一项身份操作正在进行，请稍后重试。'};
+      if(typeof code!=='string'||code.length>ECS_ACCESS_LIMIT||!/^sidecar-invite-v1\.[A-Za-z0-9_-]+$/.test(code))return {error:'邀请码格式无效。'};
+      const messages={invalid_invitation:'邀请码格式无效。',invitation_not_accepted:'邀请码无效、已过期，或已绑定到另一个 Harness。',
+        relay_upgrade_required:'Relay 尚未启用邀请码登录。',try_later:'请求过多，请稍后重试。',
+        relay_unavailable:'无法通过 HTTPS 连接 Relay，请检查网络或联系管理员。',
+        different_experiment:'此邀请码属于另一个实验，现有工作区未改变。',workspace_unavailable:'无法读取或写入本机工作区。'};
+      loginPending=true;
+      try{
+        const response=await backendJson({mode:'ecs-login',code});
+        if(response.error)return {error:messages[response.error]||'Relay 返回的接入配置无效。'};
+        const {access}=parseEcsAccess(Buffer.from(JSON.stringify(response.access)));
+        if(access.schema!=='sidecar-ecs-access/2')return {error:'Relay 未返回绑定 Harness 的接入配置。'};
+        if(config.mode!=='ecs')writePrivateJson(settingsFile(),{mode:'ecs'});
+        writePrivateJson(accessFile(),access);
+        app.relaunch();app.quit();return {ok:true};
+      }catch{return {error:'无法完成登录。请检查本机数据目录后用同一个邀请码重试。'};}
+      finally{loginPending=false;}
+    });
+    ipcMain.handle('connection:enrollment',async event=>{
+      settingsSender(event);
+      if(loginPending)return {error:'登录正在进行，请稍后重试。'};
+      const selected=await dialog.showSaveDialog(settingsWindow,{defaultPath:'harness-enrollment.json',
+        filters:[{name:'Harness 登记文件',extensions:['json']}]});
+      if(selected.canceled||!selected.filePath)return {};
+      if(loginPending)return {error:'登录正在进行，请稍后重试。'};
+      const request=await localHarnessEnrollment();
+      try{writePrivateJson(selected.filePath,request);}
+      catch{return {error:'无法保存 Harness 登记文件，请选择可写入的目录。'};}
+      return {harnessId:request.harness_id};
+    });
     ipcMain.handle('connection:import',async event=>{
       settingsSender(event);
       const selected=await dialog.showOpenDialog(settingsWindow,{properties:['openFile'],filters:[{name:'ECS 接入文件',extensions:['json']}]});
       if(selected.canceled)return {configured:fs.existsSync(accessFile())};
       const filename=selected.filePaths[0];
-      if(fs.statSync(filename).size>32768)throw new Error('接入文件过大');
-      const access=JSON.parse(fs.readFileSync(filename,'utf8'));
-      const expected=['schema','relay_url','relay_token','ca_pem','experiment_id'].sort();
-      if(JSON.stringify(Object.keys(access).sort())!==JSON.stringify(expected)||access.schema!=='sidecar-ecs-access/1')throw new Error('不是有效的 ECS 接入文件');
-      const relayURL=new URL(access.relay_url);
-      if(relayURL.protocol!=='https:'||relayURL.username||relayURL.password||relayURL.search||relayURL.hash||relayURL.pathname!=='/'||!relayURL.port)throw new Error('接入文件必须使用带端口的 HTTPS 服务地址');
-      if(typeof access.relay_token!=='string'||access.relay_token.length<32||access.relay_token.length>4096||typeof access.experiment_id!=='string'||!access.experiment_id||access.experiment_id.length>100)throw new Error('接入字段无效');
-      const certificate=new (require('node:crypto').X509Certificate)(access.ca_pem);
-      if(!certificate.ca||Date.parse(certificate.validTo)<=Date.now())throw new Error('接入证书无效或已过期');
-      const answer=await dialog.showMessageBox(settingsWindow,{type:'question',message:'信任此 ECS 接入配置？',detail:access.relay_url+'\nCA SHA-256: '+certificate.fingerprint256,buttons:['取消','导入'],defaultId:0,cancelId:0});
+      let bytes;
+      try{
+        if(fs.statSync(filename).size>ECS_ACCESS_LIMIT)return {error:'接入文件过大'};
+        bytes=fs.readFileSync(filename);
+      }catch{return {error:'无法读取接入文件，请确认文件仍可访问后重试'};}
+      let access,fingerprint;
+      try{({access,fingerprint}=parseEcsAccess(bytes));}
+      catch(error){return {error:error.message};}
+      if(access.harness_id){
+        try{
+          if((await localHarnessEnrollment()).harness_id!==access.harness_id)return {error:'此接入文件绑定的是另一个 Harness。请导出本机登记文件并联系管理员。'};
+        }catch(error){return {error:error.message};}
+      }
+      const answer=await dialog.showMessageBox(settingsWindow,{type:'question',message:'信任此 ECS 接入配置？',detail:access.relay_url+'\nCA SHA-256: '+fingerprint+(access.harness_id?'\nHarness: '+access.harness_id:''),buttons:['取消','导入'],defaultId:0,cancelId:0});
       if(answer.response!==1)return {configured:fs.existsSync(accessFile())};
-      fs.mkdirSync(path.dirname(accessFile()),{recursive:true,mode:0o700});
-      fs.writeFileSync(accessFile()+'.tmp',JSON.stringify(access),{mode:0o600});fs.renameSync(accessFile()+'.tmp',accessFile());
+      try{writePrivateJson(accessFile(),access);}
+      catch{return {error:'无法将 ECS 接入文件写入本机数据目录。请确认当前用户可写入该目录，再重试。'};}
       return {configured:true};
     });
     ipcMain.handle('connection:save',async(event,value)=>{
@@ -161,7 +216,9 @@ else {
         const answer=await dialog.showMessageBox(settingsWindow,{type:'question',message:'连接到此 Sidecar 服务？',detail:next.url+'\n该服务将提供应用页面和数据，仅连接你信任的服务。',buttons:['取消','连接'],defaultId:0,cancelId:0});
         if(answer.response!==1)return {saved:false};
       }
-      writeSettings(next);app.relaunch();app.quit();return {saved:true};
+      try{writePrivateJson(settingsFile(),next);}
+      catch{throw new Error('无法保存连接设置。请确认当前用户可写入本机数据目录，再重试。');}
+      app.relaunch();app.quit();return {saved:true};
     });
     return start();
   }).catch(error=>{dialog.showErrorBox('Sidecar 启动失败',error.message);app.quit();});

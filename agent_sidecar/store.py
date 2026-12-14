@@ -35,6 +35,24 @@ class RelayStore:
                     expires_at INTEGER NOT NULL,
                     revoked_at INTEGER
                 );
+                CREATE TABLE IF NOT EXISTS relay_harness_access (
+                    access_id TEXT PRIMARY KEY,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    expires_at INTEGER NOT NULL,
+                    revoked_at INTEGER,
+                    agent_id TEXT NOT NULL,
+                    signing_key TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS relay_harness_nonces (
+                    token_hash TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL,
+                    PRIMARY KEY (token_hash, nonce)
+                );
+                CREATE INDEX IF NOT EXISTS relay_harness_nonce_expiry ON relay_harness_nonces(expires_at);
+                CREATE TABLE IF NOT EXISTS relay_harness_invites (
+                    access_id TEXT PRIMARY KEY, invite_hash TEXT NOT NULL UNIQUE,
+                    experiment_id TEXT NOT NULL, expires_at INTEGER NOT NULL,
+                    access_seconds INTEGER NOT NULL, agent_id TEXT, revoked_at INTEGER
+                );
                 CREATE TABLE IF NOT EXISTS messages (
                     message_id TEXT PRIMARY KEY,
                     sender_id TEXT NOT NULL,
@@ -82,13 +100,70 @@ class RelayStore:
                 (token_hash, now),
             ).fetchone() is not None
 
+    def add_harness_access(self, access_id, token_hash, expires_at, identity):
+        with self.lock, self.db:
+            self.db.execute('INSERT INTO relay_harness_access VALUES (?, ?, ?, NULL, ?, ?)',
+                            (access_id, token_hash, expires_at, identity.agent_id, identity.signing_key))
+
+    def harness_access(self, token_hash, now):
+        with self.lock:
+            return self.db.execute('SELECT agent_id, signing_key FROM relay_harness_access '
+                                   'WHERE token_hash = ? AND expires_at > ? AND revoked_at IS NULL',
+                                   (token_hash, now)).fetchone()
+
+    def consume_harness_nonce(self, token_hash, nonce, expires_at, now):
+        with self.lock, self.db:
+            self.db.execute('DELETE FROM relay_harness_nonces WHERE expires_at <= ?', (now,))
+            result = self.db.execute('INSERT OR IGNORE INTO relay_harness_nonces '
+                                     'SELECT token_hash, ?, ? FROM relay_harness_access '
+                                     'WHERE token_hash = ? AND expires_at > ? AND revoked_at IS NULL',
+                                     (nonce, expires_at, token_hash, now))
+            return result.rowcount == 1
+
     def revoke_participant_access(self, access_id: str, now: int) -> bool:
         with self.lock, self.db:
-            result = self.db.execute(
+            legacy = self.db.execute(
                 'UPDATE relay_participant_access SET revoked_at = ? WHERE access_id = ? AND revoked_at IS NULL',
                 (now, access_id),
             )
-            return result.rowcount == 1
+            bound = self.db.execute(
+                'UPDATE relay_harness_access SET revoked_at = ? WHERE access_id = ? AND revoked_at IS NULL',
+                (now, access_id),
+            )
+            invite = self.db.execute('UPDATE relay_harness_invites SET revoked_at = ? WHERE access_id = ? AND revoked_at IS NULL',
+                                     (now, access_id))
+            return bool(legacy.rowcount or bound.rowcount or invite.rowcount)
+
+    def add_harness_invite(self, access_id, invite_hash, experiment, expires_at, access_seconds):
+        with self.lock, self.db:
+            self.db.execute('INSERT INTO relay_harness_invites VALUES (?, ?, ?, ?, ?, NULL, NULL)',
+                            (access_id, invite_hash, experiment, expires_at, access_seconds))
+
+    def redeem_harness_invite(self, invite_hash, experiment, identity, token_hash, nonce, nonce_expiry, now):
+        encoded = json.dumps(identity.as_dict(), sort_keys=True, separators=(',', ':'))
+        with self.lock, self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            invite = self.db.execute('SELECT * FROM relay_harness_invites WHERE invite_hash = ? AND experiment_id = ? '
+                                     'AND expires_at > ? AND revoked_at IS NULL', (invite_hash, experiment, now)).fetchone()
+            if not invite or invite['agent_id'] not in (None, identity.agent_id):
+                return False
+            registered = self.db.execute('SELECT identity_json FROM agents WHERE agent_id = ?', (identity.agent_id,)).fetchone()
+            if registered and registered['identity_json'] != encoded:
+                return False
+            if invite['agent_id'] is not None and not self.harness_access(token_hash, now):
+                return False
+            self.db.execute('DELETE FROM relay_harness_nonces WHERE expires_at <= ?', (now,))
+            result = self.db.execute('INSERT OR IGNORE INTO relay_harness_nonces VALUES (?, ?, ?)',
+                                     (invite_hash, nonce, nonce_expiry))
+            if result.rowcount != 1:
+                return False
+            if invite['agent_id'] is None:
+                self.db.execute('INSERT OR IGNORE INTO agents VALUES (?, ?, ?)', (identity.agent_id, encoded, now))
+                self.db.execute('INSERT INTO relay_harness_access VALUES (?, ?, ?, NULL, ?, ?)',
+                                (invite['access_id'], token_hash, now + invite['access_seconds'], identity.agent_id, identity.signing_key))
+                self.db.execute('UPDATE relay_harness_invites SET agent_id = ? WHERE access_id = ?',
+                                (identity.agent_id, invite['access_id']))
+            return True
 
     def close(self) -> None:
         db = getattr(self, "db", None)

@@ -161,6 +161,32 @@ def main():
     root = Path(config['data_dir'])
     if not root.is_absolute():
         raise ValueError('data_dir must be absolute')
+    if config.get('mode') == 'ecs-login':
+        from .crypto import Identity
+        from .ecs_login import LoginError, decode_invite, login
+        try:
+            decode_invite(config.get('code'))
+            marker = root / 'experiment.json'
+            experiment = json.loads(marker.read_text('utf-8'))['experiment_id'] if marker.exists() else None
+            node = root / 'node'
+            node.mkdir(mode=0o700, parents=True, exist_ok=True)
+            identity = Identity.load_or_create(node / 'identity.json')
+            result = {'access': login(config['code'], identity, existing_experiment=experiment)}
+        except LoginError as exc:
+            result = {'error': str(exc)}
+        except (OSError, ValueError, KeyError, TypeError):
+            result = {'error': 'workspace_unavailable'}
+        output.write(json.dumps(result) + '\n')
+        output.flush()
+        return
+    if config.get('mode') == 'ecs-enrollment':
+        from .crypto import Identity
+        from .harness_access import enrollment
+        node = root / 'node'
+        node.mkdir(mode=0o700, parents=True, exist_ok=True)
+        output.write(json.dumps(enrollment(Identity.load_or_create(node / 'identity.json'))) + '\n')
+        output.flush()
+        return
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopped.set())

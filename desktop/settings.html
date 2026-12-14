@@ -1,3 +1,31 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; connect-src 'none'"><title>连接设置</title><link rel="stylesheet" href="settings.css"><script defer src="settings.js"></script></head>
-<body><h1>连接设置</h1><form id="settings"><fieldset id="connection-fields" disabled><label><input type="radio" name="mode" value="ecs" checked> ECS 在线协作（默认）</label><p>189.24.102.37:8787 · HTTPS · 独立本机身份<br>公开任务与用户信息由 ECS 保存；私聊与群聊经 ECS 转发密文。确认采集后的研究记录保存在本机。</p><button type="button" id="import-access" title="导入管理员提供的接入文件">导入接入文件</button><p id="access-status" role="status">未导入</p><label><input type="radio" name="mode" value="local"> 本机四用户演示</label><label><input type="radio" name="mode" value="remote"> 其他 Sidecar 界面</label><input id="url" type="url" aria-label="Sidecar 服务地址" placeholder="https://sidecar.example.com" disabled><p>远程界面必须使用 HTTPS，不是 Relay 地址。</p><div class="actions"><button id="save">保存并重新启动</button></div></fieldset><p id="error" role="alert"></p></form></body></html>
+<body>
+  <main>
+    <header class="brand"><img src="assets/icon.png" width="34" height="34" alt=""><div><strong>Sidecar Toy</strong><h1>登录 ECS 在线协作</h1></div></header>
+    <form id="login" autocomplete="off">
+      <label for="invite-code">管理员邀请码</label>
+      <input id="invite-code" type="password" maxlength="32768" spellcheck="false" required disabled>
+      <button id="login-submit" type="submit" disabled>登录</button>
+      <p id="login-status" role="status"></p>
+      <p id="login-error" role="alert"></p>
+    </form>
+    <details id="advanced-settings">
+      <summary>连接设置</summary>
+      <form id="settings">
+        <fieldset id="connection-fields" disabled>
+          <label><input type="radio" name="mode" value="ecs" checked> ECS 在线协作（默认）</label>
+          <button type="button" id="export-enrollment" title="导出本机 Harness 公共身份">导出 Harness 登记文件</button>
+          <p id="enrollment-status" role="status"></p>
+          <button type="button" id="import-access" title="导入管理员提供的接入文件">导入接入文件</button>
+          <p id="access-status" role="status">未导入</p>
+          <label><input type="radio" name="mode" value="local"> 本机四用户演示</label>
+          <label><input type="radio" name="mode" value="remote"> 其他 Sidecar 界面</label>
+          <input id="url" type="url" aria-label="Sidecar 服务地址" placeholder="https://sidecar.example.com" disabled>
+          <div class="actions"><button id="save">保存并重新启动</button></div>
+        </fieldset>
+        <p id="error" role="alert"></p>
+      </form>
+    </details>
+  </main>
+</body></html>

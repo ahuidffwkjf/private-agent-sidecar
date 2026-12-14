@@ -11,11 +11,15 @@ from typing import Any
 class JsonHandler(BaseHTTPRequestHandler):
     server_version = "PrivateAgentSidecar/0.1"
 
-    def read_json(self) -> Any:
+    def read_body(self) -> bytes:
         length = int(self.headers.get("Content-Length", "0"))
-        if length > 2 * 1024 * 1024:
+        if not 0 <= length <= 2 * 1024 * 1024:
             raise ValueError("request body is too large")
-        return json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        return self.rfile.read(length) if length else b''
+
+    def read_json(self) -> Any:
+        raw = self.read_body()
+        return json.loads(raw.decode('utf-8')) if raw else {}
 
     def send_json(self, status: int, value: Any) -> None:
         data = json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")

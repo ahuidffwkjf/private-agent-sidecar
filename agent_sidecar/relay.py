@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import re
 import sqlite3
 import threading
 import time
@@ -16,6 +18,8 @@ from .crypto import PublicIdentity, verify_signature
 from .broadcast import verify_broadcast
 from .bootstrap import BOOTSTRAP_MANIFEST
 from .http_utils import JsonHandler, enable_tls
+from .harness_access import PROOF_HEADER, PROOF_WINDOW, proof_payload
+from .ecs_login import LOGIN_PATH, LoginError, redeem
 from .protocol import auth_payload, verify_envelope
 from .store import RelayStore
 
@@ -58,19 +62,40 @@ def make_handler(store: RelayStore, access_token: str = "", rate_limit_per_minut
             bucket.append(now)
         return True
 
-    def require_access(handler: JsonHandler) -> bool:
+    def require_access(handler: JsonHandler, raw: bytes = b'') -> bool:
+        handler.bound_agent_id = None
         if not require_rate_limit(handler):
             return False
         if shared_token or participant_access:
             token = handler.headers.get("X-Relay-Token", "").encode('utf-8')
             if shared_token and hmac.compare_digest(token, shared_token):
                 return True
-            if (participant_access and len(token) == 64
-                    and store.participant_access_active(hashlib.sha256(token).hexdigest(), int(time.time()))):
-                return True
+            if participant_access and len(token) == 64:
+                token_hash, now = hashlib.sha256(token).hexdigest(), int(time.time())
+                if store.participant_access_active(token_hash, now):
+                    return True
+                binding = store.harness_access(token_hash, now)
+                proof = re.fullmatch(r'([0-9]{1,12})\.([a-f0-9]{32})\.([A-Za-z0-9_-]{86})',
+                                     handler.headers.get(PROOF_HEADER, '')) if binding else None
+                if proof:
+                    timestamp, nonce, signature = int(proof[1]), proof[2], proof[3]
+                    agent_id = binding['agent_id']
+                    if (abs(now - timestamp) <= PROOF_WINDOW
+                            and verify_signature(binding['signing_key'], signature,
+                                                 proof_payload(token_hash, agent_id, handler.command, handler.path,
+                                                               raw, timestamp, nonce))
+                            and store.consume_harness_nonce(token_hash, nonce, timestamp + PROOF_WINDOW + 1, now)):
+                        handler.bound_agent_id = agent_id
+                        return True
             handler.send_json(401, {"error": "invalid_relay_token"})
             return False
         return True
+
+    def owns_request(handler, agent_id):
+        if handler.bound_agent_id is None or handler.bound_agent_id == agent_id:
+            return True
+        handler.send_json(403, {'error': 'harness_identity_mismatch'})
+        return False
     class RelayHandler(JsonHandler):
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
@@ -113,6 +138,8 @@ def make_handler(store: RelayStore, access_token: str = "", rate_limit_per_minut
                         "timestamp": self.headers.get("X-Timestamp"),
                         "signature": self.headers.get("X-Signature"),
                     }
+                    if not owns_request(self, authorization['agent_id']):
+                        return
                     if not _authorized(store, "inbox", authorization):
                         self.send_json(401, {"error": "invalid inbox authorization"})
                         return
@@ -130,21 +157,36 @@ def make_handler(store: RelayStore, access_token: str = "", rate_limit_per_minut
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
+            if self.path == LOGIN_PATH and participant_access:
+                if not require_rate_limit(self):
+                    return
+                try:
+                    if not 0 < int(self.headers.get('Content-Length', '0')) <= 4096:
+                        raise ValueError()
+                    self.send_json(200, redeem(store, self.read_json()))
+                except LoginError:
+                    self.send_json(401, {'error': 'invitation_not_accepted'})
+                except (ValueError, TypeError):
+                    self.send_json(400, {'error': 'invalid_login_request'})
+                except sqlite3.Error:
+                    self.send_json(503, {'error': 'login_unavailable'})
+                return
             try:
-                body = self.read_json()
+                raw = self.read_body()
+                body = json.loads(raw.decode('utf-8')) if raw else {}
                 if parsed.path == "/v1/toy":
-                    if not require_access(self):
+                    if not require_access(self, raw) or not owns_request(self, body.get('identity', {}).get('agent_id')):
                         return
                     self.send_json(200, task_directory.handle(body))
                     return
                 if parsed.path == "/v1/agents":
-                    if not require_access(self):
+                    if not require_access(self, raw) or not owns_request(self, body.get('agent_id')):
                         return
                     store.register(PublicIdentity.from_dict(body))
                     self.send_json(201, {"agent_id": body["agent_id"]})
                     return
                 if parsed.path == "/v1/broadcasts":
-                    if not require_access(self):
+                    if not require_access(self, raw) or not owns_request(self, body.get('sender_id')):
                         return
                     sender = store.identity(body.get("sender_id", ""))
                     if not sender:
@@ -157,13 +199,13 @@ def make_handler(store: RelayStore, access_token: str = "", rate_limit_per_minut
                     self.send_json(201, {"broadcast_id": body["broadcast_id"]})
                     return
                 if parsed.path == "/v1/bounty-events":
-                    if not require_access(self):
+                    if not require_access(self, raw) or not owns_request(self, body.get('sender_id')):
                         return
                     seq = store.enqueue_bounty_event(body)
                     self.send_json(201, {"event_id": body["broadcast_id"], "seq": seq})
                     return
                 if parsed.path == "/v1/messages":
-                    if not require_access(self):
+                    if not require_access(self, raw) or not owns_request(self, body.get('sender_id')):
                         return
                     sender = store.identity(body["sender_id"])
                     if not sender:
@@ -177,7 +219,7 @@ def make_handler(store: RelayStore, access_token: str = "", rate_limit_per_minut
                     self.send_json(201, {"message_id": body["message_id"]})
                     return
                 if parsed.path.startswith("/v1/messages/") and parsed.path.endswith("/ack"):
-                    if not require_access(self):
+                    if not require_access(self, raw) or not owns_request(self, body.get('agent_id')):
                         return
                     message_id = unquote(parsed.path.removeprefix("/v1/messages/").removesuffix("/ack"))
                     if not _authorized(store, "ack", body, message_id):

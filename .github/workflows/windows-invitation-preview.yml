@@ -1,0 +1,75 @@
+name: Windows invitation login preview
+
+on:
+  push:
+    branches: [codex/windows-invitation-preview]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      NO_PROXY: 127.0.0.1,localhost,::1
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: node -e "if(process.platform!=='win32'||process.arch!=='x64')process.exit(1)"
+      - run: npm --prefix desktop ci --no-audit --no-fund
+      - run: npm --prefix desktop test
+      - run: python -m pip install --no-cache-dir -r desktop/requirements-build.txt
+      - run: python -m unittest discover -s tests -p 'test_ecs_login.py' -v
+      - run: python -m unittest discover -s tests -p 'test_online*.py' -v
+      - run: npm --prefix desktop run dist
+      - name: Test invitation login from ZIP and installed EXE
+        run: node desktop/scripts/verify-download.cjs
+        env:
+          SIDECAR_VERIFY_INVITATION_LOGIN: '1'
+      - name: Collect verified packages
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, pathlib, shutil
+          root = pathlib.Path('desktop/release')
+          publish = pathlib.Path('desktop/publish')
+          publish.mkdir()
+          reports = {}
+          for name in ('zip-check', 'installer-check'):
+              report = json.loads((root / name / 'electron-smoke.json').read_text())
+              assert report['status'] == 'passed' and report['platform'] == 'win32' and report['packaged']
+              reports[name] = report
+          lines = []
+          for extension in ('zip', 'exe'):
+              source, = root.glob('Sidecar-Toy-*-win-x64.' + extension)
+              target = publish / ('Sidecar-Toy-0.3.3-win-x64-invitation-preview.' + extension)
+              shutil.copyfile(source, target)
+              lines.append(hashlib.sha256(target.read_bytes()).hexdigest() + '  ' + target.name)
+          (publish / 'SHA256SUMS').write_text('\n'.join(lines) + '\n', encoding='ascii')
+          (publish / 'validation-windows-x64.json').write_text(json.dumps({'source_commit': os.environ['GITHUB_SHA'], 'reports': reports}, indent=2) + '\n', encoding='utf-8')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sidecar-Windows-invitation-preview
+          path: desktop/publish/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: windows-invitation-diagnostics
+          path: |
+            desktop/release/**/*smoke*.json
+            desktop/release/**/login.png
+            desktop/release/builder-debug.yml
+            desktop/backend-build/backend/warn-backend.txt

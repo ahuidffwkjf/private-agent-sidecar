@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import ssl
 import threading
@@ -9,6 +10,8 @@ import time
 from urllib.parse import urlparse
 
 from .desktop import DesktopRuntime, LoopbackHTTPServer, desktop_handler
+from .crypto import Identity
+from .harness_access import BOUND_ACCESS, harness_id
 from .online import OnlineSidecar
 from .research import ResearchStore, make_research_handler
 
@@ -23,10 +26,16 @@ def load_access(path, allow_test_endpoint=False):
 
 
 def validate_access(value):
-    if not isinstance(value, dict) or set(value) != {'schema', 'relay_url', 'relay_token', 'ca_pem', 'experiment_id'}:
+    fields = {'schema', 'relay_url', 'relay_token', 'ca_pem', 'experiment_id'}
+    if not isinstance(value, dict):
         raise ValueError('invalid ECS access fields')
-    if value['schema'] != 'sidecar-ecs-access/1':
+    schema = value.get('schema')
+    if schema not in ('sidecar-ecs-access/1', BOUND_ACCESS):
         raise ValueError('invalid ECS access version')
+    if schema == BOUND_ACCESS:
+        fields.add('harness_id')
+    if set(value) != fields:
+        raise ValueError('invalid ECS access fields')
     url = urlparse(value['relay_url'])
     if url.scheme != 'https' or url.username or url.password or url.path or url.query or url.fragment:
         raise ValueError('ECS requires a credential-free HTTPS origin')
@@ -37,6 +46,10 @@ def validate_access(value):
             raise ValueError('invalid access ' + key)
     if len(value['relay_token']) < 32 or not value['relay_token'].isascii() or any(c.isspace() for c in value['relay_token']):
         raise ValueError('invalid Relay access token')
+    if schema == BOUND_ACCESS and (not isinstance(value['harness_id'], str)
+            or not re.fullmatch(r'harness:[0-9a-f]{32}', value['harness_id'])
+            or not re.fullmatch(r'[A-Za-z0-9_-]{64}', value['relay_token'])):
+        raise ValueError('invalid bound Harness access')
     if 'PRIVATE KEY' in value['ca_pem']:
         raise ValueError('access file must not contain certificate private keys')
     ssl.create_default_context(cadata=value['ca_pem'])
@@ -47,6 +60,11 @@ class OnlineDesktopRuntime(DesktopRuntime):
     def __init__(self, data_dir, token, access_file, allow_test_endpoint=False):
         super().__init__(data_dir, token)
         self.access = load_access(access_file, allow_test_endpoint)
+        self.bound_access = self.access['schema'] == BOUND_ACCESS
+        if self.bound_access:
+            identity_file = self.root / 'node' / 'identity.json'
+            if not identity_file.is_file() or harness_id(Identity.load_or_create(identity_file).agent_id) != self.access['harness_id']:
+                raise ValueError('ECS access was issued for a different local Harness')
         self.stopped = threading.Event()
         self.worker = None
         self.research_store = None
@@ -75,7 +93,7 @@ class OnlineDesktopRuntime(DesktopRuntime):
             (node / 'toy-config.json').write_text(json.dumps({'mode': 'toy', 'experiment_id': experiment,
                 'research_url': 'http://127.0.0.1:' + str(collector.server_port), 'summary': {'kind': 'demo'}}))
             self.sidecar = OnlineSidecar(node, self.access['relay_url'], self.access['relay_token'],
-                                         hardware_profile='basic', allow_offline=True)
+                                         hardware_profile='basic', allow_offline=True, bound_access=self.bound_access)
             self.stores.append(self.sidecar.store)
             server = LoopbackHTTPServer(('127.0.0.1', 0), None)
             self.url = 'http://127.0.0.1:' + str(server.server_port)

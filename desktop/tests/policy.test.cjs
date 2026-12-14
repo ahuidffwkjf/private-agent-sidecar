@@ -38,3 +38,37 @@ test('toy readiness only accepts four unique loopback users',()=>{
   assert.throws(()=>validateReady({url:'https://other.example',users}));
   assert.throws(()=>validateReady({url:users[0].url,users:[...users.slice(0,3),{name:'Dave',url:'http://remote.example:9004'}]}));
 });
+
+test('ECS import accepts Windows text encodings and keeps only backend fields',()=>{
+  const {parseEcsAccess,parseHarnessEnrollment}=require('../policy.cjs');
+  const {rootCertificates}=require('node:tls');
+  const {X509Certificate}=require('node:crypto');
+  const ca=rootCertificates.find(pem=>{
+    const cert=new X509Certificate(pem);
+    return cert.ca&&Date.parse(cert.validTo)>Date.now();
+  });
+  assert.ok(ca);
+  const access={schema:'sidecar-ecs-access/1',relay_url:'https://example.com:8787',relay_token:'x'.repeat(32),ca_pem:ca,experiment_id:'试用'};
+  const json=JSON.stringify({...access,label:'Windows export'});
+  for(const bytes of [Buffer.from(json),Buffer.from('\ufeff'+json),Buffer.from('\ufeff'+json,'utf16le'),Buffer.from('\ufeff'+json,'utf16le').swap16()]){
+    assert.deepEqual(parseEcsAccess(bytes),{access,fingerprint:new X509Certificate(ca).fingerprint256});
+  }
+  const parse=value=>parseEcsAccess(Buffer.from(JSON.stringify(value)));
+  assert.throws(()=>parse(null),/JSON 对象/);
+  assert.throws(()=>parse({schema:access.schema}),/缺少必填字段/);
+  assert.throws(()=>parse({...access,schema:'sidecar-ecs-access/3'}),/版本不受支持/);
+  const keyId='a'.repeat(32);
+  const bound={...access,schema:'sidecar-ecs-access/2',harness_id:'harness:'+keyId,relay_token:'x'.repeat(64)};
+  assert.deepEqual(parse(bound).access,bound);
+  assert.throws(()=>parse({...bound,harness_id:undefined}),/harness_id/);
+  assert.throws(()=>parse({...bound,harness_id:'another'}),/Harness 身份/);
+  const registration={schema:'sidecar-harness-enrollment/1',harness_id:bound.harness_id,
+    identity:{agent_id:'agent:'+keyId,signing_key:'a'.repeat(43),encryption_key:'b'.repeat(43),proof:'c'.repeat(86)}};
+  assert.deepEqual(parseHarnessEnrollment({...registration, private_key:'SECRET_MARKER'}),registration);
+  assert.throws(()=>parseHarnessEnrollment({...registration,harness_id:'harness:'+'b'.repeat(32)}),/公共身份/);
+  assert.throws(()=>parse({...access,relay_url:'http://example.com:8787'}),/HTTPS/);
+  assert.throws(()=>parse({...access,relay_token:''}),/令牌格式无效/);
+  assert.throws(()=>parse({...access,ca_pem:'SECRET_MARKER'}),error=>error.message.includes('CA 证书格式无效')&&!error.message.includes('SECRET_MARKER'));
+  assert.throws(()=>parseEcsAccess(Buffer.from('{')),/无法读取为 JSON/);
+  assert.throws(()=>parseEcsAccess(Buffer.alloc(32769)),/接入文件过大/);
+});

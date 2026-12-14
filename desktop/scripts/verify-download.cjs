@@ -18,7 +18,11 @@ function asset(extension){
 }
 function check(executable,reportRoot){
   fs.mkdirSync(reportRoot,{recursive:true});
-  run(process.execPath,[smoke],{env:{...process.env,SIDECAR_DESKTOP_EXECUTABLE:executable,SIDECAR_DESKTOP_RELEASE:reportRoot}});
+  const env={...process.env,SIDECAR_DESKTOP_EXECUTABLE:executable,SIDECAR_DESKTOP_RELEASE:reportRoot};
+  run(process.execPath,[smoke],{env});
+  if(process.env.SIDECAR_VERIFY_INVITATION_LOGIN==='1'){
+    run(process.execPath,[path.join(__dirname,'login-smoke.cjs'),reportRoot],{env});
+  }
 }
 const temporary=fs.mkdtempSync(path.join(os.tmpdir(),'sidecar-download-'));
 const checks=[];

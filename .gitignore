@@ -22,6 +22,7 @@ desktop/.venv/
 # Runtime tunnel addresses, node keys and operator-local deployment settings
 runtime/
 *.private.json
+*.invite.private.txt
 tailcat-server-address
 tailcat-client-public-key
 deploy/tailcat/*.env

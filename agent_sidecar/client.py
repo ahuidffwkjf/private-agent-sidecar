@@ -1,21 +1,30 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from typing import Any, Dict, List
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from .crypto import Identity, PublicIdentity
+from .harness_access import PROOF_HEADER, request_proof
 from .protocol import auth_payload
 
 
+class NoRelayRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class RelayClient:
-    def __init__(self, base_url: str, identity: Identity, access_token: str = ""):
+    def __init__(self, base_url: str, identity: Identity, access_token: str = "", *, bound_access: bool = False):
         self.base_url = base_url.rstrip("/")
         self.identity = identity
         self._access_token = access_token
+        self._bound_token_hash = hashlib.sha256(access_token.encode('ascii')).hexdigest() if bound_access else None
+        self._open = build_opener(NoRelayRedirect()).open if bound_access else None
 
     def _request(self, method: str, path: str, body: Any = None, headers: Dict[str, str] = None) -> Any:
         data = None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
@@ -23,6 +32,8 @@ class RelayClient:
         if self._access_token:
             request_headers["X-Relay-Token"] = self._access_token
         request_headers.update(headers or {})
+        if self._bound_token_hash:
+            request_headers[PROOF_HEADER] = request_proof(self._bound_token_hash, self.identity, method, path, data or b'')
         request = Request(
             self.base_url + path,
             data=data,
@@ -30,7 +41,7 @@ class RelayClient:
             headers=request_headers,
         )
         try:
-            with urlopen(request, timeout=10) as response:
+            with (self._open or urlopen)(request, timeout=10) as response:
                 return json.loads(response.read().decode("utf-8"))
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
@@ -45,6 +56,10 @@ class RelayClient:
     @property
     def access_token(self) -> str:
         return self._access_token
+
+    @property
+    def probe_token(self) -> str:
+        return '' if self._bound_token_hash else self._access_token
 
     def identities(self) -> List[PublicIdentity]:
         response = self._request("GET", "/v1/agents")

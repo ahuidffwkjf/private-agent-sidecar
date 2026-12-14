@@ -4,6 +4,7 @@ import time
 import uuid
 
 from .crypto import canonical, verify_signature
+from .harness_access import harness_id
 
 SCHEMA = "sidecar-harness-actor/1"
 
@@ -15,7 +16,7 @@ def create_actor(identity, name, role=""):
         raise ValueError("actor role must contain at most 500 characters")
     node_key_id = identity.agent_id.removeprefix("agent:")
     profile = {"schema": SCHEMA, "actor_id": f"actor:{node_key_id}:{uuid.uuid4().hex}",
-               "node_agent_id": identity.agent_id, "harness_id": f"harness:{node_key_id}",
+               "node_agent_id": identity.agent_id, "harness_id": harness_id(identity.agent_id),
                "name": name.strip(), "role": role.strip(), "created_at": int(time.time())}
     return {**profile, "signature": identity.sign(canonical(profile))}
 
@@ -25,7 +26,7 @@ def verify_actor(profile, node):
         raise ValueError("invalid actor identity")
     key_id = node.agent_id.removeprefix("agent:")
     if (profile["schema"] != SCHEMA or profile["node_agent_id"] != node.agent_id
-            or profile["harness_id"] != f"harness:{key_id}"
+            or profile["harness_id"] != harness_id(node.agent_id)
             or not isinstance(profile["actor_id"], str)
             or not re.fullmatch(r"actor:" + re.escape(key_id) + r":[a-f0-9]{32}", profile["actor_id"])):
         raise ValueError("actor does not belong to the signing node")

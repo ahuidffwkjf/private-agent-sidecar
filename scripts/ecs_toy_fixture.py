@@ -62,9 +62,18 @@ class Fixture:
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='sidecar-ecs-fixture-') as root:
-        fixture = Fixture(root)
-        print(json.dumps({'access_file': str(fixture.access_file), 'synthetic': True}), flush=True)
+        with_invite = '--invitation' in sys.argv[1:]
+        fixture = Fixture(root, participant_access=with_invite)
         try:
+            ready = {'access_file': str(fixture.access_file), 'synthetic': True}
+            if with_invite:
+                from scripts.issue_ecs_access import invite
+                legacy = json.loads(fixture.access_file.read_text())
+                code_file = Path(root) / 'test.invite.private.txt'
+                invite(fixture.store, relay_url=legacy['relay_url'], ca_file=Path(root) / 'cert.pem',
+                       experiment_id=legacy['experiment_id'], valid_days=1, valid_minutes=5, output=code_file)
+                ready['invitation_file'] = str(code_file)
+            print(json.dumps(ready), flush=True)
             sys.stdin.read()
         finally:
             fixture.close()
